@@ -39,7 +39,7 @@ use tokio::{
 
 const OPEN_TCP: u8 = 1;
 const OPEN_UDP: u8 = 2;
-const DATA: u8 = 3;
+pub(crate) const DATA: u8 = 3;
 const DATAGRAM: u8 = 4;
 const FIN: u8 = 5;
 const CLOSE: u8 = 6;
@@ -307,7 +307,7 @@ impl Drop for EndpointOwner {
 struct Frame {
     kind: u8,
     id: u64,
-    data: Bytes,
+    data: shared::FrameData,
 }
 
 impl Frame {
@@ -315,7 +315,7 @@ impl Frame {
         Self {
             kind,
             id,
-            data: data.into(),
+            data: shared::FrameData::Bytes(data.into()),
         }
     }
 }
@@ -389,7 +389,7 @@ struct Bus {
 }
 
 struct BufferedChunk {
-    data: Bytes,
+    data: shared::FrameData,
     _permit: OwnedSemaphorePermit,
     _process_permit: Option<OwnedSemaphorePermit>,
 }
@@ -620,9 +620,10 @@ impl Bus {
         );
         Ok((rx, receive_credit))
     }
-    async fn buffered_chunk(&self, data: Bytes) -> Result<Bytes> {
+    async fn buffered_chunk(&self, data: impl Into<shared::FrameData>) -> Result<Bytes> {
+        let data = data.into();
         let Some(budget) = &self.send_budget else {
-            return Ok(data);
+            return Ok(data.into_bytes());
         };
         let permit = budget.clone().acquire_many_owned(data.len() as u32).await?;
         let process_permit = match &self.process_send_budget {
@@ -635,9 +636,12 @@ impl Bus {
             _process_permit: process_permit,
         }))
     }
-    fn try_buffered_chunk(&self, data: Bytes) -> std::result::Result<Bytes, Bytes> {
+    fn try_buffered_chunk(
+        &self,
+        data: shared::FrameData,
+    ) -> std::result::Result<Bytes, shared::FrameData> {
         let Some(budget) = &self.send_budget else {
-            return Ok(data);
+            return Ok(data.into_bytes());
         };
         let Ok(permit) = budget.clone().try_acquire_many_owned(data.len() as u32) else {
             return Err(data);
@@ -677,7 +681,16 @@ impl Bus {
                     chunks[count] = chunk;
                     count += 1;
                 }
-                Err(data) => return (count, Some(Frame::new(DATA, command.id, data))),
+                Err(data) => {
+                    return (
+                        count,
+                        Some(Frame {
+                            kind: DATA,
+                            id: command.id,
+                            data,
+                        }),
+                    );
+                }
             }
         }
         (count, None)
@@ -730,6 +743,11 @@ impl Bus {
         chunks: &[Bytes],
         frame_size: usize,
     ) -> Result<usize> {
+        if let Some(shared) = &self.shared {
+            return shared
+                .send_payload_chunks(id, credit, chunks, frame_size)
+                .await;
+        }
         let mut parts = [b"".as_slice(); 16];
         let mut count = 0;
         let mut size = 0;
@@ -875,6 +893,52 @@ impl Bus {
                 // Dropping the sender wakes its task; its completion closes Go.
                 flows.remove(&id);
             }
+        }
+    }
+
+    // Only already-published data/credit frames enter this bounded group.
+    // No sender clone survives the table lock, so removing a flow still closes
+    // its command receiver and credit semaphore immediately.
+    fn route_batch(&self, frames: &mut [Option<Frame>]) {
+        if frames.len() == 1 {
+            self.route(frames[0].take().unwrap());
+            return;
+        }
+        let mut flows = self.flows.lock().unwrap();
+        let mut index = 0;
+        while index < frames.len() {
+            let id = frames[index].as_ref().unwrap().id;
+            let end = index
+                + frames[index..]
+                    .iter()
+                    .take_while(|frame| frame.as_ref().unwrap().id == id)
+                    .count();
+            if let Entry::Occupied(entry) = flows.entry(id) {
+                let flow = entry.get();
+                let mut remove = false;
+                while index < end {
+                    let frame = frames[index].take().unwrap();
+                    index += 1;
+                    if frame.kind == CREDIT {
+                        let count = frame.data.first().copied().unwrap_or(1) as usize;
+                        let available = flow.receive_credit.available_permits();
+                        if count != 0 && count <= self.flow_window && available < self.flow_window {
+                            flow.receive_credit
+                                .add_permits(count.min(self.flow_window - available));
+                        }
+                    } else if frame.kind == CLOSE || flow.sender.try_send(frame).is_err() {
+                        remove = true;
+                        break;
+                    }
+                }
+                if remove {
+                    entry.remove();
+                }
+            }
+            for frame in &mut frames[index..end] {
+                *frame = None;
+            }
+            index = end;
         }
     }
 
@@ -1522,7 +1586,7 @@ async fn relay_client_tcp(
     let stopped = tx.stopped();
     let up = relay_tcp_upload(&mut tx, &mut commands, &bus, id);
     let down = async {
-        let mut chunks = std::array::from_fn::<_, 8, _>(|_| Bytes::new());
+        let mut chunks = std::array::from_fn::<_, 16, _>(|_| Bytes::new());
         let mut budget = 0;
         while let Some(count) = rx.read_chunks(&mut chunks).await? {
             budget += bus
@@ -1601,7 +1665,7 @@ async fn relay_server_tcp(
         let stopped = tx.stopped();
         let up = relay_tcp_upload(&mut tx, &mut commands, &bus, id);
         let down = async {
-            let mut chunks = std::array::from_fn::<_, 8, _>(|_| Bytes::new());
+            let mut chunks = std::array::from_fn::<_, 16, _>(|_| Bytes::new());
             let mut budget = 0;
             while let Some(count) = rx.read_chunks(&mut chunks).await? {
                 let received = bus
@@ -2194,12 +2258,36 @@ fn bridge_tasks(
                     let mut drained = 0;
                     let mut bytes = 0;
                     while drained < 32 && bytes < 256 * 1024 {
-                        let Some((kind, id, data)) = bridge.pop(true)? else {
-                            break;
+                        // Gather no more than the ring's capacity without
+                        // waiting; stop before a control frame to preserve
+                        // its exact position relative to DATA, CREDIT and FIN.
+                        let mut routed = std::array::from_fn::<_, 8, _>(|_| None);
+                        let mut count = 0;
+                        let mut control = None;
+                        while count < routed.len() && drained < 32 && bytes < 256 * 1024 {
+                            let Some((kind, id, data)) = bridge.pop_deferred(true)? else {
+                                break;
+                            };
+                            drained += 1;
+                            bytes += data.len();
+                            let frame = Frame { kind, id, data };
+                            if matches!(kind, OPEN_TCP | OPEN_UDP | CLOSE | AUTH_RESPONSE | UPDATE_TLS) {
+                                control = Some(frame);
+                                break;
+                            }
+                            routed[count] = Some(frame);
+                            count += 1;
+                        }
+                        if count != 0 {
+                            bus.route_batch(&mut routed[..count]);
+                        }
+                        let Some(control) = control else {
+                            if count == 0 {
+                                break;
+                            }
+                            continue;
                         };
-                        drained += 1;
-                        bytes += data.len();
-                        let frame = match bus.try_command(&incoming, Frame::new(kind, id, data)) {
+                        let frame = match bus.try_command(&incoming, control) {
                             Ok(Some(frame)) => frame,
                             Ok(None) => continue,
                             Err(_) => return Ok(()),
@@ -3040,6 +3128,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grouped_routes_match_individual_routes_with_credit_close_and_overflow() {
+        let actual = capacity_bus();
+        let reference = capacity_bus();
+        let (mut actual_rx, mut actual_credit) = actual.register(1, 0).await.unwrap();
+        let (mut reference_rx, mut reference_credit) = reference.register(1, 0).await.unwrap();
+        for round in 0..128 {
+            let mut frames = std::array::from_fn::<_, 8, _>(|index| {
+                let kind = match (round + index) % 7 {
+                    0 => CREDIT,
+                    1 => FIN,
+                    2 => CLOSE,
+                    _ => DATA,
+                };
+                Some(Frame::new(
+                    kind,
+                    if (round + index) % 11 == 0 { 99 } else { 1 },
+                    Bytes::from_static(&[1]),
+                ))
+            });
+            if let Ok(permit) = actual_credit.try_acquire() {
+                permit.forget();
+            }
+            if let Ok(permit) = reference_credit.try_acquire() {
+                permit.forget();
+            }
+            for frame in frames.iter().flatten() {
+                reference.route(Frame::new(
+                    frame.kind,
+                    frame.id,
+                    Bytes::copy_from_slice(&frame.data),
+                ));
+            }
+            actual.route_batch(&mut frames);
+            assert!(frames.iter().all(Option::is_none));
+            assert_eq!(actual_credit.is_closed(), reference_credit.is_closed());
+            assert_eq!(
+                actual_credit.available_permits(),
+                reference_credit.available_permits()
+            );
+            loop {
+                let a = actual_rx.try_recv();
+                let b = reference_rx.try_recv();
+                match (a, b) {
+                    (Ok(a), Ok(b)) => {
+                        assert_eq!(
+                            (a.kind, a.id, a.data.as_ref()),
+                            (b.kind, b.id, b.data.as_ref())
+                        );
+                    }
+                    (Err(a), Err(b)) => {
+                        assert_eq!(a, b);
+                        break;
+                    }
+                    _ => panic!("grouped delivery changed the command sequence"),
+                }
+            }
+            if actual_credit.is_closed() {
+                // A reused ID must receive a fresh sender; the old receiver
+                // must close even though a later batch can use the same ID.
+                assert!(actual_rx.recv().await.is_none());
+                assert!(reference_rx.recv().await.is_none());
+                let (rx, credit) = actual.register(1, 0).await.unwrap();
+                actual_rx = rx;
+                let (rx, other_credit) = reference.register(1, 0).await.unwrap();
+                reference_rx = rx;
+                assert!(!credit.is_closed() && !other_credit.is_closed());
+                actual_credit = credit;
+                reference_credit = other_credit;
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual grouped command-routing CPU benchmark"]
+    async fn benchmark_grouped_command_routes() {
+        let reference = std::env::var_os("XHYS_ROUTE_REFERENCE").is_some();
+        for count in [1, 2, 4, 8] {
+            let mut bus = capacity_bus();
+            bus.flow_window = 16;
+            let (mut receiver, _credit) = bus.register(1, 0).await.unwrap();
+            let started = Instant::now();
+            for _ in 0..262144 {
+                let mut frames = std::array::from_fn::<_, 8, _>(|_| None);
+                for frame in &mut frames[..count] {
+                    *frame = Some(Frame::new(DATA, 1, Bytes::from_static(b"ready")));
+                }
+                if reference {
+                    for frame in &mut frames[..count] {
+                        bus.route(frame.take().unwrap());
+                    }
+                } else {
+                    bus.route_batch(&mut frames[..count]);
+                }
+                for _ in 0..count {
+                    std::hint::black_box(receiver.try_recv().unwrap());
+                }
+            }
+            println!(
+                "reference={reference} group={count} ns_per_frame={:.3}",
+                started.elapsed().as_nanos() as f64 / (262144 * count) as f64,
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn udp_mtu_retry_only_before_any_fragment_is_queued() {
         for rejected in [0, 1] {
             let payload = [7; 4096];
@@ -3289,6 +3482,187 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_shared_payload_keeps_arena_and_both_budgets_until_last_slice() {
+        let mut bus = capacity_bus();
+        let process = Arc::new(Semaphore::new(8));
+        bus.process_send_budget = Some(process.clone());
+        let local = bus.send_budget.as_ref().unwrap().clone();
+        let bridge = shared::Bridge::new().unwrap();
+        let arena = Arc::downgrade(&bridge);
+        assert!(bridge.push(true, DATA, 1, b"12345678").unwrap());
+        let (_, _, payload) = bridge.pop_deferred(true).unwrap().unwrap();
+        assert!(matches!(payload, shared::FrameData::Payload(_)));
+        let pointer = payload.as_ptr();
+        drop(bridge);
+        let data = bus.buffered_chunk(payload).await.unwrap();
+        assert_eq!(data.as_ptr(), pointer);
+        assert_eq!(data.as_ref(), b"12345678");
+        assert_eq!(
+            (local.available_permits(), process.available_permits()),
+            (0, 0)
+        );
+        let retransmit = data.slice(4..);
+        drop(data);
+        drop(bus);
+        assert_eq!(retransmit.as_ref(), b"5678");
+        assert!(arena.upgrade().is_some());
+        assert_eq!(
+            (local.available_permits(), process.available_permits()),
+            (0, 0)
+        );
+        drop(retransmit);
+        assert!(arena.upgrade().is_none());
+        assert_eq!(
+            (local.available_permits(), process.available_permits()),
+            (8, 8)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_deferred_budget_wait_releases_arena_and_partial_reservation() {
+        for process_blocked in [false, true] {
+            let mut bus = capacity_bus();
+            let process = Arc::new(Semaphore::new(8));
+            bus.process_send_budget = Some(process.clone());
+            let local = bus.send_budget.as_ref().unwrap().clone();
+            let held = if process_blocked {
+                process.clone().try_acquire_many_owned(8).unwrap()
+            } else {
+                local.clone().try_acquire_many_owned(8).unwrap()
+            };
+            let bridge = shared::Bridge::new().unwrap();
+            let arena = Arc::downgrade(&bridge);
+            assert!(bridge.push(true, DATA, 1, b"12345678").unwrap());
+            let (_, _, payload) = bridge.pop_deferred(true).unwrap().unwrap();
+            drop(bridge);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(2), bus.buffered_chunk(payload))
+                    .await
+                    .is_err()
+            );
+            assert!(arena.upgrade().is_none());
+            assert_eq!(
+                local.available_permits(),
+                if process_blocked { 8 } else { 0 }
+            );
+            assert_eq!(
+                process.available_permits(),
+                if process_blocked { 0 } else { 8 }
+            );
+            drop(held);
+            assert_eq!(
+                (local.available_permits(), process.available_permits()),
+                (8, 8)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_try_budget_failure_preserves_the_lease_for_retry() {
+        let mut bus = capacity_bus();
+        let local = bus.send_budget.as_ref().unwrap().clone();
+        let process = Arc::new(Semaphore::new(8));
+        bus.process_send_budget = Some(process.clone());
+        let held = process.clone().try_acquire_many_owned(8).unwrap();
+        let bridge = shared::Bridge::new().unwrap();
+        assert!(bridge.push(true, DATA, 1, b"12345678").unwrap());
+        let (_, _, payload) = bridge.pop_deferred(true).unwrap().unwrap();
+        let pointer = payload.as_ptr();
+        let payload = bus.try_buffered_chunk(payload).unwrap_err();
+        assert!(matches!(payload, shared::FrameData::Payload(_)));
+        assert_eq!(payload.as_ptr(), pointer);
+        assert_eq!(payload.as_ref(), b"12345678");
+        assert_eq!(local.available_permits(), 8);
+        drop(held);
+        let data = bus.try_buffered_chunk(payload).unwrap();
+        assert_eq!(data.as_ptr(), pointer);
+        assert_eq!(
+            (local.available_permits(), process.available_permits()),
+            (0, 0)
+        );
+        drop(data);
+        assert_eq!(
+            (local.available_permits(), process.available_permits()),
+            (8, 8)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "manual shared-payload/send-budget ownership benchmark"]
+    async fn benchmark_shared_send_ownership() {
+        struct ReferenceChunk {
+            data: Bytes,
+            _permit: OwnedSemaphorePermit,
+            _process_permit: Option<OwnedSemaphorePermit>,
+        }
+        impl AsRef<[u8]> for ReferenceChunk {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+        async fn reference_chunk(bus: &Bus, data: Bytes) -> Result<Bytes> {
+            let Some(budget) = &bus.send_budget else {
+                return Ok(data);
+            };
+            let permit = budget.clone().acquire_many_owned(data.len() as u32).await?;
+            let process_permit = match &bus.process_send_budget {
+                Some(budget) => Some(budget.clone().acquire_many_owned(data.len() as u32).await?),
+                None => None,
+            };
+            Ok(Bytes::from_owner(ReferenceChunk {
+                data,
+                _permit: permit,
+                _process_permit: process_permit,
+            }))
+        }
+        let reference = std::env::var_os("XHYS_SHARED_OWNER_REFERENCE").is_some();
+        let mut bus = capacity_bus();
+        bus.send_budget = Some(Arc::new(Semaphore::new(65536)));
+        bus.process_send_budget = Some(Arc::new(Semaphore::new(65536)));
+        let bridge = shared::Bridge::new().unwrap();
+        for size in [64, 4096, 16384] {
+            let payload = vec![0x5a; size];
+            #[cfg(feature = "allocation-profile")]
+            {
+                // Run this ignored fixture alone: the diagnostic allocator
+                // counts the complete test process, including other threads.
+                let before = crate::allocation_profile::live_objects();
+                assert!(bridge.push(true, DATA, 0, &payload).unwrap());
+                let (_, _, data) = bridge.pop_deferred(true).unwrap().unwrap();
+                let data = if reference {
+                    reference_chunk(&bus, data.into_bytes()).await.unwrap()
+                } else {
+                    bus.buffered_chunk(data).await.unwrap()
+                };
+                let live = crate::allocation_profile::live_objects() - before;
+                assert_eq!(live, if reference { 2 } else { 1 });
+                drop(data);
+                assert_eq!(crate::allocation_profile::live_objects(), before);
+                println!("reference={reference} bytes={size} live_owner_allocations={live}");
+            }
+            let started = Instant::now();
+            for id in 0..262144 {
+                assert!(bridge.push(true, DATA, id, &payload).unwrap());
+                let (_, _, data) = bridge.pop_deferred(true).unwrap().unwrap();
+                let data = if reference {
+                    reference_chunk(&bus, data.into_bytes()).await.unwrap()
+                } else {
+                    bus.buffered_chunk(data).await.unwrap()
+                };
+                std::hint::black_box(&data);
+                drop(data);
+            }
+            println!(
+                "reference={reference} bytes={size} ns_per_frame={:.3} frame_bytes={} buffered_owner_bytes={} reference_owner_bytes={}",
+                started.elapsed().as_nanos() as f64 / 262144.,
+                std::mem::size_of::<Frame>(),
+                std::mem::size_of::<BufferedChunk>(),
+                std::mem::size_of::<ReferenceChunk>(),
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn tcp_batch_flushes_before_waiting_for_local_or_process_budget() {
         for process_limit in [false, true] {
             let mut bus = capacity_bus();
@@ -3510,7 +3884,7 @@ mod tests {
                 } else {
                     let frame = received.try_recv().unwrap();
                     assert_eq!((frame.kind, frame.id), (DATAGRAM, 1));
-                    frame.data
+                    frame.data.into_bytes()
                 };
                 let (address, payload) = parse_address(&data).unwrap();
                 assert_eq!(address, b"target");

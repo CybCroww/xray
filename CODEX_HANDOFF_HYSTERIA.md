@@ -1,6 +1,6 @@
 # Codex Handoff: Native Hysteria Memory and Capacity
 
-Date: 2026-11-21
+Date: 2026-11-24
 Workspace: `/home/danya2271/ProxVless/XPray-core`
 
 ## Request and Scope
@@ -997,3 +997,796 @@ remove STOP_SENDING cleanup, half-close correctness or stream-limit checks.
 Both fifteen-minute corrected-adaptive soaks now pass: plain/shared17591
 recycles, Salamander/socket17580, one permanent echo stream and no reconnect.
 Logs: `soak-adaptive-15m.log` and `soak-adaptive-masked-socket-15m.log`.
+
+## ACK Prefix Fast Path and General Performance Round (2026-11-23)
+
+The user explicitly accepts meaningful microbenchmark wins, while retaining
+the overall goal of maximum throughput/minimum latency/low RSS. Baseline
+`5a0afcdc`. Accepted production change is only Quinn-proto SendBuffer::ack:
+when the ACK starts at the unacknowledged base and no ranges are queued,
+discard that prefix without a temporary range-tree insertion/removal.
+All other ACKs retain the old range-set algorithm. Shared prefix-consumption
+helper preserves payload owners, offsets, retransmits and the exact original
+deque shrink/capacity policy. Shared bridge production behavior is unchanged;
+the full-queue/close regression from its rejected experiment is retained.
+
+Seven alternating-order samples compare old/new algorithms in one test binary:
+one-chunk full ACK67→35ns, partial56→25ns; eight-chunk full146→118ns,
+partial123→95ns. One-chunk reordered129→147ns: document the micro regression
+instead of claiming every ACK is faster. Isolated test-only allocator counts
+one-chunk sequential ACK1allocation/192bytes→0/0. Production allocator unchanged.
+64scenario differential testing compares data, byte counters, stream offsets,
+retransmissions and exact metadata capacity to the old reference.
+
+Five matched both-native end-to-end samples per variant/workload: upload
+369.85→377.06MB/s, download330.83→330.80; bulkCPU421.08→439.31µs upload
+and493.18→501.30 download. CPU is not universally lower. Upload peakRSS
+87.40→80.67MiB, download56.12→56.25. Idle TCPp99=194.1→189.4µs,
+UDP181.0→170.7, paced567.1→485.6 at unequal achieved background60.96→63.16MiB/s.
+These local samples do not prove general speed/latency/RSS factors; accepted
+claim is the sequential-ACK allocation/work reduction.
+
+Three alternating1000-session capacity samples per variant pass512MiB guard:
+median idleRSS138.3→135.7MiB, peak223.5→221.8, duplex151.65→153.98MiB/s,
+heartbeatp99=2670.3→2554.7µs. No1GiB cgroup; retain original memory caveats.
+320release/321debug Quinn-proto +3ignored,129engine, production/library Clippy,
+fresh-linked Go race xhysteria/hysteria/handoff/supervisor/proxy pass.
+Single-session192live/1200churn, flow rejection/recovery, masks, short flows,
+100ms RTT bulk pass. Strict direct/cascade256/4096 UDP:8000/8000,
+zero sampled kernel drops/duplicates. No new fifteen-minute ACK variant soak.
+
+Full report: `docs/hysteria-ack-prefix-performance.md`. Raw accepted results
+and test-only allocation instrumentation:ignored `build_assets/ack-prefix-20261123/`.
+Earlier ACK/shrink/merged-range/shared-waiter candidates were reverted; preserve
+their `ack-batching`, `ack-fastpath`, `ack-combined`, `shared-fastpath` logs,
+including invalid identical-binary cache comparison and missing-time setup.
+The native/Go overall latency/RSS gap remains. Do not report an end-to-end
+speedup percentage equal to the47.8–55.4% single-chunk micro improvement.
+Commit/push all task changes to four origin branches normally; no upstream,
+force push, remote deployment or neighboring-worktree changes.
+
+## Bounded Lazy Receive-Object Cache (2026-11-23)
+
+Baseline829b79d1. Quinn formerly attached recycled Recv objects to every new
+permitted stream ID, keeping post-burst receive metadata even for unused IDs.
+Cache at most32 closed receive objects per connection, and take them only on
+actual DATA/RESET/read/STOP access. Already-open lookup directly returns Recv,
+without taking/reconstructing the entry. Eviction applies only to closed
+objects. Stream limits/MAX_STREAMS, flow windows, process budgets, ACK prefix
+optimization and third-party STOP_SENDING/half-close fixes are unchanged.
+
+Five alternating protocol-fixture samples:128sessions ×256gapped RX streams
+then STOP/reset; retained objects32768→4096, object/assembler metadata
+32.25→4.03MiB (-87.5%), fixtureRSS50.99→22.48MiB, lifecycle421.15→318.98µs
+per state. This is isolated post-burst retention, not a whole-Xray RSS factor.
+The first helper prototype reconstructed live entries and its download
+regressed about8%; retain its recv-cache-20261123 logs, not final claims.
+
+Final five-run both-native loopback medians:upload364.42→363.03MB/s,
+download326.92→317.70 (-2.82%). BulkCPU438.59→457.57µs upload and
+502.04→522.54 download. BulkpeakRSS83.77→78.19MiB /62.25→55.42.
+IdleTCPp99=205.9→202.6µs, UDP201.8→191.9; paced588.2→608.1 at
+background60.31→60.26MiB/s. Accept as memory-retention optimization with
+documented throughput/CPU tradeoff, not a universal speedup.
+
+Three1000-session capacity samples per variant:idleRSS137.6→135.4MiB,
+peak221.4→219.6, duplex143.86→140.72MiB/s, heartbeatp99=2724.5→2770µs.
+All6pass512MiB guard; no1GiB cgroup. The isolated post-burst saving is not
+expected in this low-per-session-concurrency capacity fixture.
+
+324release/325debug Quinn-proto +4ignored,129engine and applicable Clippy pass.
+Fresh-linked Go race xhysteria/hysteria/handoff/supervisor/proxy pass.
+New tests cover cache bound, DATA/read/STOP/reset reuse, cleared state,
+last-payload release and second256stream burst. Shared/socket Salamander
+192live/1200churn, cap recovery, masks/shortflows/100msRTT pass.
+StrictUDPdirect/cascade256/4096 gets8000/8000; kernel drops/duplicates0.
+Linuxamd64/Androidarm64API26 build pass; no device or fresh15min cache soak.
+
+Report:docs/hysteria-receive-cache-performance.md. Final data/artifacts:
+ignored build_assets/recv-cache-fast-20261123/. Initial prototype and expected
+failing baseline:recv-cache-20261123/. Preserve failed fixture Clippy logs.
+Commit/push all task paths to four origin branches, no force/upstream push.
+No production restart/deployment or neighboring-worktree edits.
+
+## CPU Optimization Round: Direct Salamander Hash (2026-11-23)
+
+Baseline9c39305b. Accepted change is only Salamander key hashing:
+PSK lengths4–120bytes keep a128byte input prefix and use existing SIMD
+one-shot unkeyed BLAKE2b-256(PSK||8byte salt), with shared immutable Params.
+Longer PSKs retain the old prehashed State algorithm behind a Box.
+Inline mask size224→136bytes on amd64; long PSKs additionally allocate224byte
+State. No allocation per packet. Salt/XOR/layer order/GSO/GRO/wire/ABI,
+budgets, flow control, stream compatibility and SeqCst wakes stay unchanged.
+
+Seven same-engine-binary hash+XOR samples: short-key savings about1–8%;
+long-key timings mixed near unchanged. Independent vectors/boundary tests
+cover120/121byte transition,128varying salts and cloned templates.
+Additional standalone exact-production-method fixture for actual25byte PSK,
+with both references blackboxed, saves9.2%/3.0%/5.5% at64/1200/1452bytes;
+source/logs:fixture-packet.* in the final artifact directory.
+
+First five-run end-to-end matrix has large bulk variability and mixed
+results; keep it intact, not as the sole speed claim. Additional five
+alternating512MiB controls after all task builds/functional tests finish:
+upload379.85→384.65MB/s, CPU429.710→425.457µs/64KiB,
+download343.24→349.76MB/s, CPU505.851→493.325µs/64KiB.
+Whole-process user instructions9.35438→9.29993billion upload and
+9.91626→9.85737billion download; hardware counters100% active.
+BulkpeakRSS90.20→88.29MiB /55.62→54.38; no universal RSS factor.
+
+Five one-server-CPU controls:243.90→244.16MB/s and
+497.842→497.337µs total CPU/duplex exchange, p9932.711→33.913ms.
+Four-server-CPU original three medians751.09→755.51MB/s,
+608.46→606.12µs and p9913.376→11.925ms. All34managed server samples pass
+strict relay/public drop gates. Ordinary32MiB/s paced latency is mixed:
+TCPidle p99174.4→172.5µs, UDP163.2→165.6, paced409.7→413.0 at
+31.70→31.49MiB/s attained background. No general minimum-latency claim.
+
+All6capacity1000-session samples pass512MiB guard: median idleRSS137.2→135.6,
+peak221.2→221.0MiB, duplex149.75→152.45MiB/s, heartbeatp992844.6→2759.7µs.
+130engine/20core,324release/325debug Quinn-proto tests and selected-library
+Clippy pass; ignored benchmark counts1/1/4/4. Fresh Go race native adapter,
+hysteria,handoff,supervisor,proxy pass. Both-bridge masked quic-go192live/
+1200recycles, finite window, cap recovery, masks, shortflows, concurrent
+transfers,100msRTT pass. Strict UDP8000/8000; kernel drops/duplicates0.
+Linuxamd64 and Androidarm64/API26 build; no new15minute soak/device runtime.
+Known unrelated repository-wide Go/all-target Clippy limitations persist.
+
+SendBuffer cursor is NOT adopted: micro wins27–97% sequential lookup, but
+repeat one-core managed bulk240.29→227.00MB/s. Its production source was
+restored exactly. Copy+XOR fusion and four-packet BLAKE2b batching also
+regress common QUIC packet sizes and were completely reverted.
+Preserve all source/logs in ignored send-lookup,send-cursor-final,
+mask-fused,salamander-batch directories dated20261123.
+
+Accepted final artifacts:build_assets/salamander-direct-20261123/.
+Candidate Xray0e567bcb6557ab9b2f314fec2343e0f8c263638242a7033c940a4a6b2e48fdeb,
+interop263af5d82a9f4b49477e6a36a3b2d917c2188b2ea3bc5250324125d715a37ae2.
+Reports:docs/hysteria-salamander-direct-performance.md and
+docs/hysteria-send-cursor-experiment.md. Commit/push all task paths normally
+to four origin branches; no force/upstream push, remote deployment/restart
+or neighboring-worktree edits.
+
+## 400 MB/s Upload / 370 MB/s Download Qualification (2026-11-23)
+
+User sets target400/370MB/s. This round introduces no runtime code change:
+all three measured code candidates were completely reverted.
+Accepted outcome is an explicitly measured one-worker-per-role profile,
+plus native/libxhysteria/bench-throughput.sh and the qualification report.
+No global runtime defaults are reduced based on a single-session benchmark.
+
+Seven alternating paired ORIGINAL512MiB samples, same4fd935d5binary,
+both-native loopback, shared bridge, one pooled QUIC session,
+Salamander+WireGuard, CPUs4–7,GOMAXPROCS4:
+4→1native workers per role gives upload385.16→409.60MB/s,
+download350.24→429.85. Process CPU422.734→399.601µs per64KiB upload,
+489.036→397.151download; peakRSS90.80→70.87MiB /55.09→51.38.
+TCPidle p99192.2→189.5µs, UDP181.7→180.5, paced438.8→401.8 at
+31.61→31.76MiB/s attained background. Target400upload passes5/7
+(392.70–412.79);370download7/7 (418.76–439.48). Goal reached by median,
+not a per-run minimum guarantee, WAN/device factor or many-user aggregate
+throughput guarantee. The settings apply before runtime initialization;
+the first client fixes its shared-runtime worker count.
+Three-sample search also measures2workers416.87/394.68MB/s, kept separate.
+
+Ten earlier1GiB baseline samples gave427.325/387.475MB/s; an original512MiB
+four-worker control gave382.57/357.56,0/5target passes. Both remain recorded:
+do not substitute larger samples/changed host conditions for the512MiBgoal.
+
+Candidate1 raised QUIC receive chunks8→16, no added wait/credit/window change:
+upload428.98→424.99MB/s, download386.78→348.06, CPU451.367→505.611µs
+download.130engine tests pass; rejected and engine.rs restored exactly.
+Candidate2 checked newest SendBuffer chunk first without fields/cursor:
+325proto tests pass; microtail8chunks12.112→4.598ns, but head5.388→6.541ns.
+Five paired transport samples upload427.18→420.51,download388.17→366.99MB/s,
+downloadCPU447.817→477.032µs and instructions19.309→19.463billion.
+Rejected; send_buffer.rs and experiment tests restored exactly.
+Candidate3 runtime-dispatchedAVX2XOR passes131engine tests, improves
+1200/1452byte hash+XOR micro6.1%/7.6%, but paired512MiBdownload
+359.97→350.21MB/s,CPU475.164→488.644µs. Fully reverted with all logs/source.
+Production stream compatibility, windows/budgets,8read chunks,SeqCst wakes
+and all earlier accepted changes remain unchanged.
+
+Artifacts:ignored build_assets/throughput-400-370-20261123/, including
+baseline/candidate binaries, profile, complete per-run data/counters,
+candidate source/test snapshots and reproduction scripts.
+Report:docs/hysteria-throughput-target-performance.md.
+Fresh restored baseline:130engine,324release/325debug Quinn-proto and
+selected-library Clippy,5Go race packages, both-bridge third-party192live/
+1200churn, masks/shortflows/cap recovery/concurrent transfers/100msRTT pass.
+StrictUDP8000/8000 kernel drops/duplicates0. Three1000-session capacity
+samples pass512MiB guard, peakRSS median222.3MiB (not a1GiBcgroup).
+Profile1worker compatibility/RTT/masks and strictUDP8000/8000 also pass.
+Restored xray matches original0e567bcb... byte-for-byte; restore native
+archives after rejected builds too, not merely source files.
+Benchmark script passes bash-n/ShellCheck and actual reuse/build-path bulk
+smokes. Built harness matches baseline263af5d8...; full-build smoke gives
+409.97/438.35MB/s with1worker, kept separate from7paired qualification.
+
+Task commits publish benchmark script and qualification docs to four origin
+branches. No force/upstream push, production deployment/restart or neighboring
+worktree edit. Keep all candidates, sample sizes and failed observations.
+
+## Completed: Physical CPU-Budget Scaling Matrix (2026-11-23)
+
+User requested profiles for1/2/4/6/8/10/12/14/16physical cores. Runtime is
+unchanged from4fd935d5; no production/default/UDPbuffer changes or deployment.
+HostXeonE5-2698v3,16physical/32SMT,single socket. Physical representatives
+4..15,0..3,one percore. CPU budgets cover COMBINED client/server/TCPtarget,
+not isolated server capacity.32TCPflows,shared bridge,Salamander+WireGuard.
+
+Final drained-calibration matrix:ignored build_assets/core-scaling-20261123/
+qualification-v4,interop-drained.test.516fresh samples,43configs*4workloads*
+3repeats,463zero-drop/53rejected. All metrics, failures and commands retained.
+Initial316duplex searches and intermediate series are DEVELOPMENT/candidate
+evidence; never mix their hashes/timings with final results. Exact-port
+diagnostics confirmed real receive drops, not solely stale counter scope.
+Final fixture waits for prior calibration engines to stop, captures socket
+baseline inside each benchmark invocation, retains counter descriptors and
+holds streaming TCPtargets through the final snapshot. Driver gates drops.
+
+Selected C/S/pool and median upload/downloadMBps:
+1:1/1/2,174.47/188.79;2:2/2/2,289.51/327.15(candidate ONLY,6drops in one
+sample; neither2core finalist fully clean);4:2/2/2,439.67/450.46;
+6:2/6/2,583.73/571.64;8:2/4/4,692.37/765.16;
+10:4/8/2,699.62/623.44;12:2/4/4,668.33/831.11;
+14:4/8/2,686.77/641.13;16:2/4/4,691.93/825.09.
+All selected4..16core streaming samples individually exceed400/370MBps.
+4/10core selected profiles miss relativepacedp99gate(default*1.10),explicit.
+All attained backgrounds pass57.6MiB/s gate. No universal optimum guarantee.
+
+Committed reportdata:docs/hysteria-core-scaling-20261123/ (516observations,
+failed sample metrics,manifest/finalists/invocation,results/CSV,9environment
+profiles,9CPUperfsummary,chart,acceptanceJSON).Report:
+docs/hysteria-core-scaling-performance.md. Raw logs/perf/binaries remain
+ignored. Perf covers whole process setup/TLS/calibration/cleanup,userCPUonly;
+its5-7%elliptic-curve symbol is not a steady-state bulkCPUclaim.
+bench-scaling.sh/.py reproduce search or --finalists --skip-screen qualification.
+Invocation hash/mode recorded; no stale qualified.env survives reclassification.
+
+Validation passed:130release engine tests(1ignored),5packageGo race
+(xhysteria,hysteria,handoff,nodex-supervisor,proxy/hysteria),4scaling128x race
+smokes,7Python parser/gate tests,ShellCheck/bashsyntax,reusewrapper fullsmoke.
+At1/4/16cores:mask compatibility/concurrent/credit/cap/100msRTT,thirdparty
+shared/socket streamlimit/recycle,strictUDP8000/8000 EACH with0kernel
+UDPdrops/duplicates. FunctionalUDPdiffersfrom32flowcontinuousstreaming;
+passing it does not erase failed streaming samples. No fresh15minsoak,
+Androiddevice/WAN/isolated-servercapacity or repository-widetest claim.
+
+Publish benchmark/report/profile changes with normal commits/cherry-pick-x
+and atomicpush to4origin branches. Do not force/upstream-push,deploystart,
+or alter existing auxiliary/neighbor worktrees. The active worktree isandroid.
+
+## Completed: One/two-core experiment round (2026-11-24)
+
+Baseline `19052c8e`. No runtime candidate from this round was retained.
+Do not claim a new general Hysteria speedup. Added reproducible A/B tooling,
+focused tests and complete final experiment evidence. No VPS deployment,
+restart or neighboring/previous auxiliary worktree changes.
+
+Rejected and reverted: Go read batching (`batch/final/ready/server`),
+ready-queue-before-mutex (`lock`), last-range lookup (`range`), in-place
+ACK-range extension (`inplace`), and bounded empty send metadata (`cache`).
+Read batching improved one-core upload 137.13→181.09 MB/s but worsened paced
+p99 and RSS. Range insertion saved 37–54% in micros but had mixed transport.
+
+The final send cache retained <=4 empty Bytes descriptors, 128 B per drained
+open send stream on amd64, never payload owners. Seven same-binary alternating
+micros: 32.444→14.429 ns/write-transmit-ACK cycle, approximately 55.5% lower.
+This local win remains documented, not represented as whole-Hysteria gain.
+
+Final cache evidence: 48 combined one/two-core samples, 48 four/eight-core
+controls, 24 managed-server samples, 14 micro samples, six capacity runs.
+Three paired samples per transport configuration; all timing/drop observations
+retained. Complete client/server/target CPU budget is distinct from independent
+managed-server CPU accounting.
+
+Combined results:
+- One core: duplex 179.92→172.73 MB/s, upload 142.10→139.36,
+  download 182.56→182.85; paced p99 4689→4742 µs.
+- Two cores: upload 294.16→289.76, download 327.80→327.16;
+  paced p99 2226→2370 µs. Two candidate download samples had kernel drops;
+  baseline had none. Controls had three nonzero-drop samples per revision.
+- Managed server: throughput 230.05→231.11 / 412.00→415.68 MB/s,
+  total server-side CPU 525.193→522.211 / 573.429→567.445 µs.
+  All 24 managed samples had zero ingress/public UDP drops.
+- 1000 sessions: peak-before-close RSS 225.1→222.3 MiB, but server lifetime
+  CPU 4.185→4.251 seconds and heartbeat p99 2561.4→2693.2 µs.
+
+Cache candidate validation passed: 325 release / 326 debug Quinn-proto tests
+(five ignored); 130 release engine tests (one ignored); release library Clippy
+with -D warnings; fresh-linked race tests for five Go packages. One/two-core
+mask/concurrency/credit/capacity/100 ms RTT checks and masked shared/socket
+third-party 192 concurrent streams / 1200 close-reopen checks passed.
+Strict UDP: 8000/8000 per budget, direct/cascade 256/4096 bytes, sampled kernel
+drops and duplicates zero. All six capacity runs passed 512 MiB guard.
+Android arm64/API26 build passed using NDK30.0.14904198. No new 15-minute soak,
+WAN/device performance or full-repository green claim.
+
+Source and Linux/Android archives were then restored to baseline. Linux archive
+SHA256 `2a1cd8dcabb972412c9521ce3e8b11927b41859225d841351610d0a9dea697d6`;
+interop `83f181dd99fba83916b62552730576b7b0528d75626f604ffea2f4b09c9d58ea`;
+standalone Xray `0e567bcb6557ab9b2f314fec2343e0f8c263638242a7033c940a4a6b2e48fdeb`.
+Both Linux executables cmp-identical to baseline. Android baseline rebuilt;
+native archive SHA256
+`5c06dfe74c4bf05528c3e27de8040eef72183d6434a7655796e974e985b3d3a9`.
+
+`native/libxhysteria/bench-low-core.py` compares before/after harnesses,
+with manifests including binary/driver hashes and relevant environment.
+Records affinity, exact commands, loadavg, individual metrics and median/min/max
+with explicit drop-sample counts. Invalid/incomplete/failed logs stop resumption;
+timeouts TERM then KILL the entire process group. Seven focused plus seven
+existing scaling unit tests pass. Actual one-core pair ran all four workloads,
+eight fresh processes; same-manifest resumption reused all logs.
+
+Report: `docs/hysteria-low-core-performance.md`.
+Data: `docs/hysteria-low-core-20261123/send-cache-rejected.json`;
+historical patch `send-cache-rejected.patch` is evidence only, not runtime.
+Earlier range evidence: `range-rejected.json` (120 transport +42 micro samples).
+Raw logs, source snapshots, all intermediate binaries:
+ignored `build_assets/low-core-20261123/`. Preserve failed/aborted evidence.
+
+Standing authorization: publish accepted tooling/reports to all four origin
+branches via ordinary commits/cherry-pick-x and atomic push; never force or push
+upstream. Existing branch-specific differences and auxiliary worktrees remain.
+Future optimization should start from baseline, not reapply rejected candidates
+without new evidence. The 400/370 MB/s target is not newly qualified on 1/2 cores
+by this experiment.
+
+## Completed: AES-GCM and scheduler investigation (2026-11-24)
+
+Baseline `a8f604ee`, runtime unchanged from `4fd935d5`. User asked to investigate
+AES-GCM and scheduling/queues/wakeups. No production candidate was retained.
+The source and both native archives match baseline. No deployment/restart.
+
+Standalone `native/libxhysteria/tools/crypto-bench/` compares ring0.17.14
+and AWS-LC1.19.0/sys0.47.0 through rustls0.23.46 QUIC packet/header APIs.
+Dependencies are isolated from the main manifest/lockfile. Seven alternating
+repeats on CPU4,262144seal/open/header cycles each: AWS slower19.57% at64B,
+8.58% at512B,5.84% at1200B,4.46% at1452B. Cross-provider payload/header
+checks, tamper rejection and wrong-AAD rejection pass. Final source's separate
+56-observation validation and release Clippy -D warnings pass.
+
+Rejected scheduler experiments each have48fresh samples,3paired repeats,
+1/2physical cores,32flows,pool2,workers per role=budget,shared bridge,
+Salamander+WireGuard. Event interval7→31/global7 gives two-core
+pacedp991876→2100µs,duplexCPU+1.75%;one-core bulk+1–2% is insufficient.
+Global queue7→31/event7 gives one-core upload184.69→143.69MB/s,
+CPU333.742→420.886µs/64KiB. Two-core pacedp992205→2039µs butCPU+3.74%.
+Both matrices retain two baseline/one candidate nonzero-drop samples.
+Do not claim universal regression factors from three repeats.
+Event candidate passed130release engine tests,one ignored.
+
+Queue audit:coalesced pending swaps and full-ring SeqCst handshakes remain;
+DATA/credit already bypass control queue;bounded ring/payload leases/yields.
+No load-and-skip or notify-one replacement was accepted without wakeup proof.
+No new queue-size or batching patch.
+
+Fresh baseline managed-server profiles use independent client CPUs8–15,
+server/ingress/echoCPU4or4,5,two live generations,65536duplex exchanges.
+Attach after same two server PIDs stable4seconds;record8seconds499Hz userCPU,
+server generations+supervisor/echo only. Profiling executable `.text` exactly
+matches stripped baseline,SHA256
+94fae78c2a13ef7cf8dee735bd9b30fa3eb9817382d2ed9da32ac1cde0ca8f15.
+Both instrumented fixtures pass strict zero publicUDP/ingress drop gates.
+
+IMPORTANT:perf's automatic mixed Go/Rust labels are wrong for some addresses,
+even on unstripped build (AES appears as runtime.pclntab). Final summaries use
+first sampled IP mapped into nm -n -S -C exact function extents,not perf names.
+Initial stripped attempts are excluded. 2588/4846 samples;resolved groups:
+AES/header15.80%/15.27%,QUIC13.52%/13.78%,BLAKE2b3.98%/3.84%.
+About14.84%/15.68% unresolved,mainlylibc. No total copy/scheduler/kernel claim.
+Stable-thread voluntary switches188760/409371,involuntary61166/159398
+around recording window;24/37stablethreads,1/2new excluded. Counts do not
+prove redundant wakes. Instrumented throughput is not candidate acceptance.
+
+Report `docs/hysteria-crypto-scheduling-performance.md`.
+Data/historical patches `docs/hysteria-crypto-scheduling-20261124/`.
+Ignored raw scripts/logs/recordings/binaries:
+`build_assets/crypto-scheduling-20261124/`,including `profile-server.py` and
+`symbolize-profile.py`. Keep failed/initial diagnostics.
+
+Next useful research:measure packet fullness/rate and work/wakes per delivered
+MiB;reduce queue/ownership/credit handoffs while preserving bounds,p99 andloss.
+Do not reapply either rejected interval globally or replace ring on this host
+without new evidence. Standing authorization to commit/push accepted tooling
+and evidence to all four origin branches remains;ordinary commits/cherry-pick-x,
+atomic push,no force/upstream/VPS/neighbor-worktree changes.
+
+User follow-up asks whether ring also wins on ARM. Answer remains unknown:
+no extrapolation from Xeon. Host x86_64;ADB device list empty. Standalone
+dual-provider benchmark cross-build passes Androidarm64/API26 with NDK30.
+Prepared ignored `build_assets/crypto-scheduling-20261124/crypto-bench-android-arm64`,
+SHA25685a454b5d3128528dcf3c2bdc7ff5fe5a707e7b7dda3165f2174403a480de00e.
+No device execution or ARM performance claim. README includes cross-build/run
+recipe;measure on actual target before changing provider there.
+
+## Completed: Compact shared-payload/send-budget ownership (2026-11-24)
+
+User moved away from crypto and requests optimization of complex transport
+paths. Baseline d1856927; standing commit/push authorization to all four
+origin branches persists. No deployment/restart or neighboring worktree edits.
+
+Accepted source changes: src/shared.rs,src/engine.rs,src/allocation_profile.rs.
+FrameData holds ordinary Bytes or a moveable arena Payload lease. Shared
+command pop defers Bytes::from_owner until send-budget permits are attached,
+so one owner replaces nested payload+budget owners. Consumers without a
+budget can materialize ordinary Bytes. Lease Drop still returns the same slot;
+last Quinn slice keeps the arena and both permits alive.
+
+Initial uncompact variant grew Frame48→56B and budget owner64→72B, saving
+2–6% in micros but producing mixed multicore/server results. Not accepted.
+Its complete80lowcore+48controls+24managed observations,42micros and6allocator
+checks are preserved in docs/hysteria-shared-owner-20261124/uncompacted-rejected.json.
+Ignored artifacts/source snapshots:build_assets/shared-owner-20261124/.
+
+FINAL candidate narrows validated slot0..15 from usize to u8. FrameData reuses
+Bytes' niche: Frame48B,budget owner64B unchanged on amd64. 133release engine
+tests pass,2ignored. New regressions verify last-slice arena/budget lifetime,
+cancellation at local/process budget, and failed try_acquire preserving the
+lease/address for retry. Concurrent shared release/publication test uses raw
+FrameData. Diagnostic allocator confirms2→1live owner allocations per frame
+and complete cleanup. Normal-allocator seven paired same-binary CPU4 micros:
+64B225.919→214.940ns;4096B273.789→251.760;16384B627.468→600.553.
+Reference shares compact parser/layout and uses separate old-sized budget
+wrapper;it isolates ownership,not entire old transport.
+
+Completed sequentially:133release/133debug engine tests,seven paired micros,
+allocator checks,native/harness/Xraybuilds;5paired1/2core A/B(80samples),
+3paired4/8controls(48),3pairedmanaged1/2(24),release engineClippy-Dwarnings,
+fresh5packageGorace;1/2mask/concurrency/credit/capacity/100msRTT andHTTP
+file/proxy/trailers/cancel/early-response checks;masked thirdpartyshared/socket
+192concurrent/1200churn/finite-window checks;strictUDP8000/8000perbudget,
+saturatedUDP6000/6000perbudget,retained/saturated-drain tests;3paired1000session
+capacity;Androidarm64NDK30/API26build. All pass. No task builds/tests overlap
+timed matrices. Original v1 acceptance was explicitly deferred to this variant.
+
+Compact artifacts:build_assets/shared-owner-compact-20261124/.
+Progress logs:ab-progress.log,control-progress.log,managed-progress.log,
+validation-progress.log,progress.log. Source snapshots and SHA manifest there.
+Native compact archive SHA
+9e66f59f147bd87b1ca807bd1a394f8c184ff6af446c2a5c33ee65da07c6b998.
+Android native archive SHA
+fbefa3bb9e4ba0ce518ab83a6f14c9717f400e90a6b7831217edaa3706a5bb93.
+Android Xray SHA466ae45f89cd8153ddea783959c220c828fba86b13b48f4336afffca89eb8446.
+
+Initial8corecontrols showed worse duplex/pacedp99. Four additional paired
+repeats of those exact workloads,binaries/settings completed after acceptance
+builds/tests. Retain initial3 and added4 separately. All7pair medians:
+duplex665.16→676.79MB/s,CPU1157.700→1138.740µs,p9927044→25920µs;
+pacedp993224→3229µs,CPU1062.021→1032.785µs,background63.99→64.00MiB/s.
+Large p99 regression from initial3 did not persist;not a universal speed factor.
+
+Accepted for deterministic ownership metadata reduction with unchanged frame/
+queue bounds and passed lifetime/transport acceptance. Five-pair combined
+one-core up178.42→182.45MB/s,down186.15→190.53;two-core292.03→293.73 /
+328.65→337.27. Pacedp994695→4603µs /2207→1845. All40candidate lowcore
+samples zero kernel drops;baseline two nonzero download samples at2cores.
+Controls have8coreupload drops in all3samples per revision;do not qualify
+them as loss-free. Managed24samples zero ingress/publicUDPdrops.
+
+Explicit tradeoffs:one-core combined bulk-duplexp9959.319→65.428ms;
+managed one-core252.86→248.78MB/s,totalCPU477.039→485.453µs.
+Managed2corebulk451.25→451.54MB/s essentially unchanged. Two-core paced CPU
+perprobe increases while p99 improves.1000session peak-before-closeRSS
+222.4→222.7MiB;no intrinsic process RSS reduction claim. No all-metrics win.
+No device/WAN/new15minute-soak/full-repository-green/deployment claim.
+
+Final report docs/hysteria-shared-owner-performance.md.
+Final168transport/6capacity/42micro/6allocator observations and validation in
+docs/hysteria-shared-owner-20261124/results.json. Earlier152sample variant
+and exact historical source patch are uncompacted-rejected.json/.patch.
+finish-evidence.py generated final report/data and verifies source hashes,
+library hashes and passing logs. Do not rerun it after editing/reverting source
+without accounting for source/binary consistency;it rewrites result tables.
+
+Standing publication authorization:focused ordinary commit,cherry-pick-x on
+fresh disposable worktrees,atomicpushall4origin,verifyremoteheads. No force,
+upstream push,remote VPS or existing auxiliary/neighbor worktree changes.
+Future optimization starts from this accepted compact version;keep the mixed
+transport/latency/RSS limits explicit instead of claiming the micro factor
+for the entire transport.
+
+## Bridge queue, notification and flow lookup fast paths (2026-11-24)
+
+User explicitly requested audit items1/2/4. Baseline is accepted compact-owner
+HEADab53428e7628b61c1e89b493378c728bdf18adcc,not an earlier pre-fusion binary.
+Implementations in transport/internet/xhysteria/engine.go and native
+engine.rs: lazy queued-send timer,remove premature reservation notify,
+single-reader Go last-Conn cache with closed-channel validation,and Rust
+max8already-published noncontrol routes per table lock/per consecutive ID
+lookup. No batching delay;control ordering,32descriptor/256KiB turn limits,
+existing queue/window/budget sizes,worker defaults,Tokio7/7,crypto andSeqCst
+handshakes remain. User's unrequested audit item3,Conn.waitWrite,is unchanged.
+
+Go tests cover0allocation available queued sends with future deadline,
+expired/full/closed cleanup,notification only after publication,and cached
+route deletion/IDreuse/engine stop. Rust differential regression compares
+group routing with individual routing across DATA/CREDIT/FIN/CLOSE,overflow,
+missing IDs,closed receivers and registration reuse. No sender survives the
+table lock;removal still closes its receiver/credit state.
+
+All acceptance completed sequentially,with no task builds/tests overlapping
+timed matrices:134release/134debug Rust tests,release engine Clippy-Dwarnings,
+fresh five-package native Go race tests;1/2core masks/concurrency/HTTP file/
+proxy/lifecycle/short-flow credits/capacity recovery/100msRTT;masked third-party
+shared/socket192concurrent/1200churn/finite-window;strict direct/cascadeUDP
+256/4096B,8000/8000per budget,zero sampled drops/duplicates;saturated managed
+UDP6000/6000per budget,zero ingress/publicUDPdrops;retained/saturated-drain;
+3paired1000session capacity;Androidarm64API26NDK30.0.14904198build. No skips.
+
+Five-pair1/2core A/B80samples+three-pair4/8controls48+managed1/2core24;
+seven paired Rust micros56observations;Go current-candidate micros28.
+Go table/last-flow lookup16.770→9.033ns,zero allocations. Rust2/4/8ready-frame
+group reductions11.14/19.16/22.44%. Group1 calls original route;its9.45%
+difference is dispatch/codegen/timing,not lock-amortization proof. No old
+queued-send timer-policy micro timing was collected;allocation test proves
+the candidate's available-queue zero-allocation behavior.
+
+Initial1coreupload183.72→143.84MB/s and8coreduplex726.46→669.98 raised
+concerns. Five extra pairs each of1upload/4download/8duplex/8paced,40samples,
+retain all first measurements. Then6repeats of4variants(before,Go-only,
+Rust-only,full)×1upload/8duplex,48diagnostic samples,rotate/reverse order.
+Diagnostic builds complete first;both production source files restored
+byte-for-byte,source hashes and Linux archive match exact accepted candidate.
+No diagnostic env flag added to production.
+
+All240transport samples retained,including nonzero drops. All14same-binary
+8coreduplex pairs:728.62→727.75MB/s,CPU1042.887→1042.556µs/op,
+p9921290→19956µs. Initial large8core regression does not persist across all
+observations.8corepaced8pairs p992688.5→2721µs remains slightly worse.
+1core upload bimodality remains unresolved: all16same-binary pairs median
+183.03→163.99MB/s,mean165.34→163.57;below160MB/s7/16baseline vs8/16candidate.
+Extra5pairs medians183.17→183.80,diagnostic6pairs141.70→184.51;both isolated
+components reproduce both modes. No intrinsic21.7%slowdown established,and
+no general one-core upload improvement claimed. Do not discard original
+regressions or present later samples alone as proof of universal improvement.
+
+Combined1/2corepacedp994585→4441 /2286→2146µs. Managed1core250.12→250.84MB/s,
+bulk p9936787→38064µs worsens. Managed2core451.10→457.93MB/s,
+total serverCPU521.012→513.409µs/op,p9919457→18119µs.1000session peak-before-
+closeRSS222.2→221.9MiB,no material intrinsic memory reduction established.
+One candidate2coreupload,one baseline4coredownload recheck,and all3eightcore
+upload samples per revision have kernel drops;keep them in summaries and
+separate from strict UDP acceptance. No WAN/device/new15minute soak/full-
+repository-green/deployment claim.
+
+Accepted for requested operation/allocation reduction and measured micro
+CPU wins,with mixed transport/latency/RSS limits explicit.
+Report docs/hysteria-bridge-fastpaths-performance.md;all240transport/6capacity/
+56Rustmicro/28Gomicro records,validation,source/binary hashes and exact scripts:
+docs/hysteria-bridge-fastpaths-20261124/results.json.
+Ignored raw artifacts build_assets/bridge-fastpaths-20261124/;source snapshots,
+candidate.patch,run.sh,validate.sh,recheck.py,isolate.py,export.py and progress
+logs there. export.py accepted verifies exact sources,archive and all passing
+acceptance logs before exporting;do not rerun after unrelated runtime edits.
+
+Linux native archive SHA
+c56253fba054ce92917a28a6719b02746e16150a9dfb91ae8ecd14026740869a.
+Android native archive SHA
+563ada08090c4d2a9d56dd6db64b4dda7fcbd91affd83201ccab0903fba2aa63.
+Standing authorization:explicit-path ordinary commit,cherry-pick-x on fresh
+disposable worktrees,atomic push all4origin branches,verify remote heads.
+No force/upstream push,VPS action,existing auxiliary/neighbor worktree edits.
+
+## Active per-frame work investigation (2026-11-24)
+
+User requested audit targets1/2/3/4/5 after the bridge fastpaths round.
+BaselineHEAD6cfd8baf2c9ce363d1123090498d70dbd336b418.
+Ignored artifacts build_assets/bridge-work-20261124/;draft report
+docs/hysteria-bridge-work-performance.md. No new commit/publication yet.
+
+Current candidate: lazy queued Conn.waitWrite timer; reusable protected
+eventfd callback; Rust shared DATA publication groups up to4ready frames
+under one credit acquisition/lock/head publication; native receive arrays
+8→16ready chunks; bounded per-payload-slot Go metadata reuse through new
+common/buf.ReusableBuffer. Buffer.Release has no metadata writes after its
+owned callback. Current reuse uses a per-slot Go mutex to establish Go-side
+happens-before independent of C atomics. ABI6,ring8,slots16,DATA16KiB,credits,
+byte budgets,workers,Tokio7/7,crypto andSeqCst wakeup handshakes unchanged.
+Receive workspace descriptor count does change;do not claim all memory bounds
+unchanged. Bytes still copy into the shared arena.
+
+9candidate source/test hashes and full snapshots in source-hashes.json/source/.
+Measured Linux native archive69b55b710694c79bd3dcb4de931ad5a868f18f4697a024d4ff8fb8100d64417e.
+Baseline before-harness SHA9781fe6ff3a7be8b132fe8b70e5d462cbe7250311b5163b6bfcf55964c38ae1b.
+Before-Xray copied from accepted prior bridge-fastpaths after build.
+No runtime source edit since snapshot. Do not edit while finish.sh runs:
+it builds race/Android and temporary diagnostic Go source/restores exact source.
+
+Completed:137release/137debug Rust tests,4ignored;releaseClippy-Dwarnings;
+fresh Go race common/buf+xhysteria and4other packages. Rust tests cover
+publication wrapping/inline fallback/onecredit/multiple flows. Go tests cover
+queued0alloc/expiry/close,notification0alloc/errorrearm/concurrency,metadata
+0alloc/concurrent UDP slot reuse,and callback-time buffer rebinding.
+
+Baseline diagnostic8runs withCPU/mem/mutex/block profiles reproduces
+136–137MB/s/53allocs vs192–194MB/s/36–37allocs per64KiB.
+Separate8counter-only before runs show slow mode~207kDATA/GiB,~5.2kB/frame;
+fast~100kDATA/GiB,~10.6kB/frame. This establishes extra framing work,not the
+original scheduling/packetization trigger. Fixture SetDeadline on cnc wrapper
+is a no-op;timer fix is not the proven cause/cure of upload bimodality.
+
+Initial screening51samples,before/batch8/batch16. Eight upload repeats per
+variant still show both modes;16ready chunks alone does not eliminate it.
+Three-pair1corepaced p994348→3849us and8coreduplex731.26→770.80MB/s for
+batch16 before metadata reuse. Those binaries/source snapshots remain separate.
+
+Final candidate micros:7pairs timer301.4→251.7ns no-deadline,772.8→316.3ns
+future-deadline,3→0allocs. Same-binary eventfd195.8→159.7ns,2→0allocs;
+metadata124.0→61.77ns,1→0allocs(reference/candidate channel-escaped metadata,
+excludes actual bridge per-slot mutex). Native grouped publication2/4frames
+758.981→719.261 /757.445→691.721ns/frame;1frameessentiallyflat.
+Its micro does not rearm go_pending each group;do not claim measured syscall
+savings from that test. Total98micro observations.
+
+Main5pair1/2core matrix80samples complete:1coreduplex184.04→187.16MB/s,
+upload182.98→184.62,download193.27→197.74;pacedp994455→3550us.
+2coreduplex319.22→324.48,upload296.91→298.84,download335.49→337.41;
+pacedp991844→1661. Saturated2coreduplex p9943132→49258us worsens.
+Allocs fall substantially. Do not infer large intrinsic RSS improvement from
+the1coredownload131.21→83.32MiB mixed process peak;capacity check pending.
+Kernel drop samples2coredownload1per revision;retain all observations.
+
+4/8core3pair controls48samples complete:4coreduplex487.56→497.50MB/s,
+upload462.46→473.32,download488.89→492.13;pacedp991194→1278us worsens.
+8coreduplex727.00→682.36MB/s worsens,p9921874→23089us;
+upload652.44→658.56,download746.16→754.18,pacedp992698→2860us worsens.
+All3eightcoreupload samples per version have UDP drops;other controls zero.
+Do not hide these initial regressions or claim universal scaling win.
+
+Managed3pairs24samples complete:1core254.58→258.84MB/s,totalCPU474.684→466.443us,
+bulk p9936761→38575us worsens;latencyp992441→2406us.
+2core459.63→465.04MB/s,CPU512.549→507.126us,p9919298→18613us;
+latencyp993455→3335us. Strict ingress/publicUDPdrop gates zero.
+
+Currently running exec session19762: finish.sh (finish-progress.log).
+Controls+managed done;validate.sh has completed1/2corefunctional/streams/
+strictUDP8000/8000perbudget,no loss/duplicates. At checkpoint saturated/drain
+stage,then6capacity observations,AndroidAPI26,then frame-diagnostic-after.py.
+All task builds/tests/benchmarks sequential with no overlap timed matrices.
+
+NEXT after finish.sh completes: run recheck.py >recheck-progress.log. It
+predeclares4additional pairs for2duplex/4paced/8duplex/8paced;at4/8cores also
+rotates batch16(no Go metadata reuse) to isolate cache costs.44observations:
+32final before/after +12component diagnostics. Keep initial/additional/joint.
+Then assess whether per-slot mutex metadata cache has persistent scale cost.
+Possible bounded follow-up,NOT applied/tested: shared.go.atomic and
+atomic-slot.patch replace per-slot mutex with Go ready CAS/store,marking
+Go metadata complete before native free-slot release. This reduces4mutex
+atomic operations to2state operations and avoids publishing a slot while
+still holding its metadata mutex. Race/lifetime proof and fresh exact-source
+measurements required before adoption;do not present as completed.
+
+export.py expects all acceptance/after-frame/recheck outputs,verifies137tests,
+6package race,allUDP/drain/capacity,source hashes and normal archive. It
+exports184final/recheck+63screen/isolation,6capacity,98micro,24diagnostic
+observations when all expected files exist. Decision/acceptance prose still
+needs honest final assessment. If runtime changes,rebuild/relabel evidence
+instead of rerunning against stale source hashes/binaries.
+
+Remaining:finish validation,rechecks,accept/reject or bounded fix of cache
+scale concern;final report/results,PERFORMANCE and this handoff update;
+explicit-path commit,ordinarycherry-pick-x on fresh detached worktrees,atomic
+pushall4origin,verify remote heads,remove only newly created worktrees.
+Standing user publication authorization applies,no permission question needed.
+
+LATEST: mutex candidate finished all checks and44additional observations.
+All7eight-coreduplex pairs732.19→706.12MB/s,CPU1049.042→1087.848us,
+p9920140→21195us;additional4pairs alone improve,but initial regression remains
+in joint data. No-cache batch16 also mixed. All247transport/6capacity/98micro/
+24diagnostic records frozen in docs/hysteria-bridge-work-20261124/mutex-candidate.json,
+decisionpending/superseded. It is not the published final runtime.
+
+Applied one bounded follow-up: Go per-slot ready CAS/store instead of mutex.
+Release marks Go metadata complete BEFORE native free-bit return;read acquires
+ready and rejects duplicate live leases BEFORE incrementing owner refs.
+Buffer.Release still has no writes after callback. New duplicate-live-lease
+test and existing concurrency/lifetime/0alloc tests pass fresh Go race.
+No adaptive Go read batching or further Rust/crypto/queue-bound changes.
+
+Current exact-source artifacts/snapshots/scripts:
+build_assets/bridge-work-atomic-20261124/. 9source/test hashes there.
+Exec81258 runs build-final.sh then finish.sh:137release tests/Clippy,
+fresh2package race,98micros,new1/2core5pair matrix80,controls48,managed24,
+remaining4package race,debug137,functional/UDP/drain/capacity/Android,
+then frame-diagnostic-after.py. At latest checkpoint lowcore repeat3 finished.
+Do not overlap any other builds/tests/benchmarks.
+
+After exec81258 completes,run this NEW root's recheck.py sequentially.
+It predeclares4pairs×4cases(2duplex,4paced,8duplex,8paced)×3versions
+(before,after,mutex),48observations:32final+16mutexcomponent. Exact mutex binary
+copied as interop-mutex.test. Then run NEW export.py accepted/rejected/pending;
+it retains historical51screening separately,archives prior mutex evidence,
+verifies current sources/libs/full acceptance,and rewrites final report/data.
+Its generation has only been syntax-checked;inspect output assertions.
+No final acceptance/publication yet. Assess mixed metrics honestly;original
+upload trigger remains unresolved even though doubled framing is established.
+
+LATEST VALIDATION UPDATE: exec81258 stopped in ready-state validate.sh because
+supervisor TestControlLostAckReplaysExistingChannelWithoutChangingOwner got
+EOF + read/proc/stat ESRCH after deliberate controller exit86. Initial log
+preserved as go-race-initial-failed.log. Plain no-native10repeat did not
+reproduce;source inspection identifies os.IsNotExist excludes ESRCH returned
+if process disappears after pidfd_open/before or during proc read.
+Necessary separate reliability fix now uncommitted:
+cmd/nodex-xray-supervisor/broker_recovery_linux.go introduces processStatusGone
+using errors.Is(ENOENT/ESRCH),used by brokerDead and waitBrokerExit.
+New broker_recovery_linux_test.go checks actual proc PathError ESRCH,ENOENT,
+wrappedESRCH,nil,EACCES/EIO;existing live-unresponsive test protects no replay.
+20focused groups +fresh4package native race now pass. Source hashes in
+broker-source-hashes.json. This code is separate cmd package,not part of the
+transport benchmark binaries. Commit separately before performance commit.
+
+Active exec59563 resumes validate.sh after that fix,then after-frame diagnostics
+and NEW recheck.py. At latest checkpoint strictUDP1corepassed,2corefunctional
+running. Ready-state main80/controls48/managed24 already complete. Initial
+new1coreupload183.85→145.45median,mean176.654→160.604,slow1/5vs3/5;
+4/8controls still mixed. Do not hide mode imbalance or claim it fixed.
+Recheck expanded after this new concern to5cases(1upload,2duplex,4paced,
+8duplex,8paced)×4pairs×3versions(before,after,mutex)=60samples:
+40final before/after +20mutexcomparison. New exporter expects60,includes
+broker failure/fix/focused evidence,192final/recheck+20mutexcomparison+
+51historicalscreening,6capacity,98micro,24diagnostic. Check generated
+joint1upload summary includes initial5 +extra4,not extra4alone.
+
+Historical mutex-candidate.patch now stored beside its JSON;verified in an
+isolated temporary Git index to reconstruct all9measured source snapshots
+from6cfd8baf. No user index/worktree changes from that check. Raw8C2after-frame
+diagnostics retain both modes (~100k vs~200kframes/GiB);trigger still unresolved.
+No third layout/read-batching candidate has been applied. Ready CAS/store is
+the only bounded follow-up;finish current evidence before selecting/publishing.
+
+## Final per-frame work checkpoint (2026-11-24; supersedes active notes above)
+
+All validation, after-frame diagnostics and60additional observations completed;
+no background task from this experiment remains. The exact ready-state runtime
+is accepted for per-frame operation/allocation reduction,not a universal speed,
+latency or RSS improvement. No further runtime edit was made during publication.
+Separate supervisor ESRCH correction is already committed ascffb8e6f.
+
+All192final/recheck+20mutex-isolation+51historical-screening transport samples,
+6capacity,98micro and24diagnostic observations are retained in
+docs/hysteria-bridge-work-20261124/results.json. Historical mutex variant:
+mutex-candidate.json and mutex-candidate.patch;superseded,not current runtime.
+Export verifies all9current source/test hashes,archives,acceptance logs and
+fresh prepublication137release/137debug/Clippy/6package race checks.
+No task builds/tests overlap timed matrices.
+
+Final micros:future-deadline queued send776.20→316.70ns,3→0allocs;
+eventfd195.10→160.00ns,2→0allocs;escaped metadata122.70→61.66ns,
+1→0allocs(excludes slot ready synchronization);native2/4frame groups
+save5.85/8.48%(no eventfd pending rearm in micro).
+
+Keep all mixed transport findings visible:
+- 1corepacedp994554→3581µs;2core1769→1828worsens.
+- All9one-core upload pairs:median183.32→183.92MB/s,
+  mean165.98→166.76,below160MB/s4/9per revision. Trigger unresolved.
+- All9two-core duplex:319.84→322.04MB/s,p9943734→47977µs.
+- All7eight-core duplex:731.82→703.11MB/s,
+  CPU1049.94→1087.12µs/op,p9920876→23371µs. Additional4alone improve,
+  but do not cancel the joint regression.
+- Managed1/2coretransfer254.34→257.93 /458.14→466.58MB/s.
+- 1000session peakRSS219.50→222.40MiB,throughput167.03→166.03MiB/s,
+  heartbeatp993795→3938.8µs. No intrinsic RSS/capacity win established.
+- All8instrumented after-frame runs are slow (~200–208kDATA/GiB);
+  baseline diagnostics show both modes. They are not acceptance throughput
+  and do not establish the original packetization/scheduler trigger.
+
+Linux native archive69b55b710694c79bd3dcb4de931ad5a868f18f4697a024d4ff8fb8100d64417e.
+Android archiveafdb17ba2426f754e35a67d32f9baa5e674f0d17bb95ae34862d7ef21fbdbdf6.
+Report docs/hysteria-bridge-work-performance.md and PERFORMANCE.md are final.
+No ARM performance/WAN/new15minute-soak/full-repository-green/deployment claim.
+
+User explicitly reiterated:commit all current changes and push all branches.
+Publish both supervisor and measured runtime commits to the4origin branches
+with ordinarycherry-pick-x on new disposable detached worktrees and atomic push.
+Verify remote heads and leave the main worktree clean. Do not force push,
+push upstream,modify VPSs or existing auxiliary/neighbor worktrees.
+
+Branch compatibility audit found only the intentional regular-buffer Size
+difference in touched runtime/test files:android4096,all3serverbranches8192.
+Preserve those values during cherry-pick. Numeric A/B source hashes refer to
+android's measured source,not serverbranches8KiB settings;report notes this.
+Publication worktrees are disposable and receive separate fresh native race
+checks before atomic push.
