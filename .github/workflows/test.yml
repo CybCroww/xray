@@ -85,7 +85,7 @@ jobs:
         run: go test -race -timeout 20m ./app/dns/... ./app/proxyman/... ./transport/internet/tagged/... ./transport/internet/splithttp/... ./transport/internet/hysteria/... ./proxy/hysteria/...
 
   native-hysteria:
-    if: github.ref_name == 'nodes-rust' || github.base_ref == 'nodes-rust'
+    if: github.ref_name == 'nodes' || github.base_ref == 'nodes'
     runs-on: ubuntu-22.04
     permissions:
       contents: read
